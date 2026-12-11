@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="page-version" content="89b98f4dc019578a663ef6ed344a90fcd78326e5a5a9d31aa6d260b0c313ad8e">
+  <meta name="page-version" content="5b8ecca9db2f633bd35d0aa126f6e981ec743d6f57dc6f8d6ea3330a445b614f">
   <title>Soundclips verwalten</title>
   <style>
     :root {
@@ -207,7 +207,15 @@
     const CHUNK_FALLBACK = 512;
     const FFMPEG_VERSION = "0.12.10";
     const FFMPEG_CDN = "https://cdn.jsdelivr.net/npm";
-    const ESPTOOL_JS_URL = "https://unpkg.com/esptool-js@0.7.0/bundle.js";
+    // Feste CDN-Dateien mit Subresource-Integrity: Weicht eine Datei ab, lädt die Seite sie nicht.
+    // Bei einem Versionswechsel die Hashes neu berechnen (sha256, base64).
+    const FFMPEG_ASSETS = Object.freeze({
+      library: { url: FFMPEG_CDN + "/@ffmpeg/ffmpeg@" + FFMPEG_VERSION + "/dist/umd/ffmpeg.min.js", integrity: "sha256-TvnobKfYiw3qvBaKtjAz2PUsXoNPEndEGGkmI5Zcv0A=" },
+      worker: { url: FFMPEG_CDN + "/@ffmpeg/ffmpeg@" + FFMPEG_VERSION + "/dist/umd/814.ffmpeg.js", integrity: "sha256-xHAuL3SWcbL5zwfkc4q69FEfwNiVJa1qk7w8KorQgio=" },
+      core: { url: FFMPEG_CDN + "/@ffmpeg/core@" + FFMPEG_VERSION + "/dist/umd/ffmpeg-core.js", integrity: "sha256-smarW5UlVYgd1jEGY5hplKGCrLK3/yXPEKJfejesKyE=" },
+      wasm: { url: FFMPEG_CDN + "/@ffmpeg/core@" + FFMPEG_VERSION + "/dist/umd/ffmpeg-core.wasm", integrity: "sha256-n1eUelvVMNjwDFs/LLKjSS+qfl2CMxU0LWqGVtCmt7c=" }
+    });
+    const ESPTOOL_JS = Object.freeze({ url: "https://unpkg.com/esptool-js@0.7.0/bundle.js", integrity: "sha256-AOvm+wsgKXbT4qPGuaa9Q4wmqB0q9nOclawnamTBqE4=" });
     const APP_FLASH_ADDRESS = 0x10000;
     const APP_PARTITION_SIZE = 0x78000;
     const LOUDNESS_TOLERANCE = 0.5;
@@ -420,22 +428,39 @@
       filesystemUsageLabel.textContent = formatSize(usedBytes) + " von " + formatSize(totalBytes) + " belegt (" + percent.toLocaleString("de-CH", { maximumFractionDigits: 1 }) + " %) · " + formatSize(totalBytes - usedBytes) + " frei";
     }
 
-    function loadScript(src) {
+    function loadScript(src, integrity) {
       return new Promise(function (resolve, reject) {
         const script = document.createElement("script");
         script.src = src;
+        script.integrity = integrity;
+        script.crossOrigin = "anonymous";
         script.onload = resolve;
         script.onerror = function () { reject(new Error("Der Audio-Encoder konnte nicht geladen werden.")); };
         document.head.appendChild(script);
       });
     }
 
-    async function fetchAssetBlobURL(url, type, blobURLs) {
-      const response = await fetch(url);
+    // fetch() prüft den Integritätshash, bevor der Inhalt weiterverwendet wird.
+    async function fetchVerifiedBlobURL(asset, type, blobURLs) {
+      let response;
+      try {
+        response = await fetch(asset.url, { integrity: asset.integrity });
+      } catch (_) {
+        throw new Error("Eine benötigte Datei konnte nicht sicher geladen werden (Netzwerk oder Prüfsumme). Bitte erneut versuchen.");
+      }
       if (!response.ok) throw new Error("Eine Datei des Audio-Encoders konnte nicht geladen werden.");
       const objectURL = URL.createObjectURL(new Blob([await response.arrayBuffer()], { type: type }));
       blobURLs.push(objectURL);
       return objectURL;
+    }
+
+    async function importVerifiedModule(asset) {
+      const blobURLs = [];
+      try {
+        return await import(await fetchVerifiedBlobURL(asset, "text/javascript", blobURLs));
+      } finally {
+        for (const url of blobURLs) URL.revokeObjectURL(url);
+      }
     }
 
     function loadFfmpeg() {
@@ -444,13 +469,14 @@
           const blobURLs = [];
           let ffmpeg = null;
           try {
-            const versionPath = "@ffmpeg/ffmpeg@" + FFMPEG_VERSION + "/dist/";
-            const corePath = FFMPEG_CDN + "/@ffmpeg/core@" + FFMPEG_VERSION + "/dist/umd/";
-            if (!window.FFmpegWASM) await loadScript(FFMPEG_CDN + "/" + versionPath + "umd/ffmpeg.min.js");
+            // Das Skript bleibt bei seiner CDN-URL: Die Bibliothek leitet daraus die Worker-URL ab.
+            if (!window.FFmpegWASM) await loadScript(FFMPEG_ASSETS.library.url, FFMPEG_ASSETS.library.integrity);
             if (!window.FFmpegWASM || !window.FFmpegWASM.FFmpeg) throw new Error("Der Audio-Encoder ist nicht verfügbar.");
 
-            const workerScriptURL = FFMPEG_CDN + "/" + versionPath + "umd/814.ffmpeg.js";
-            const workerURL = await fetchAssetBlobURL(workerScriptURL, "text/javascript", blobURLs);
+            const workerScriptURL = FFMPEG_ASSETS.worker.url;
+            const workerURL = await fetchVerifiedBlobURL(FFMPEG_ASSETS.worker, "text/javascript", blobURLs);
+            const coreURL = await fetchVerifiedBlobURL(FFMPEG_ASSETS.core, "text/javascript", blobURLs);
+            const wasmURL = await fetchVerifiedBlobURL(FFMPEG_ASSETS.wasm, "application/wasm", blobURLs);
             ffmpeg = new window.FFmpegWASM.FFmpeg();
             const NativeWorker = window.Worker;
             let workerRedirected = false;
@@ -462,7 +488,7 @@
               }
             };
             try {
-              await ffmpeg.load({ coreURL: corePath + "ffmpeg-core.js", wasmURL: corePath + "ffmpeg-core.wasm" });
+              await ffmpeg.load({ coreURL: coreURL, wasmURL: wasmURL });
             } finally {
               window.Worker = NativeWorker;
             }
@@ -920,7 +946,7 @@
       try {
         if (!selectedPort) selectedPort = await navigator.serial.requestPort();
         const [esptool, image] = await Promise.all([
-          import(ESPTOOL_JS_URL),
+          importVerifiedModule(ESPTOOL_JS),
           loadFirmwareImage(latestFirmwareManifest)
         ]);
         await closeSerialConnection();
