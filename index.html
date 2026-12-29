@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="page-version" content="5b8ecca9db2f633bd35d0aa126f6e981ec743d6f57dc6f8d6ea3330a445b614f">
+  <meta name="page-version" content="7eedac839b43ef357fd0e404fb9bac3545b4a7d7eff74f6ced7b246a62f3d257">
   <title>Soundclips verwalten</title>
   <style>
     :root {
@@ -278,6 +278,7 @@
     let latestFirmwareManifest = null;
     let firmwareUpdateAvailable = false;
     let firmwareRetryInBootloader = false;
+    let opusSupport = {};
     let selectedFiles = [];
     let selectedOpusNames = new Set();
     let listedFiles = [];
@@ -601,14 +602,65 @@
       return (name.replace(/\.[^.]*$/, "") || "audio") + ".opus";
     }
 
+    function opusSupportForVersion(version, compare) {
+      return {
+        longPackets: compare(version, "1.0.7") >= 0,
+        largeTags: compare(version, "1.0.8") >= 0
+      };
+    }
+
+    function compatibleOpus(bytes, { longPackets, largeTags } = {}) {
+      // Ogg lacing values of 255 continue the same packet, even across pages.
+      const signature = (offset, text) => {
+        for (let i = 0; i < text.length; i++) {
+          if (bytes[offset + i] !== text.charCodeAt(i)) return false;
+        }
+        return true;
+      };
+      let offset = 0, packet = 0, length = 0, start = 0;
+      while (offset < bytes.length) {
+        if (offset + 27 > bytes.length || !signature(offset, "OggS") || bytes[offset + 4] !== 0) return false;
+        const segments = bytes[offset + 26];
+        const table = offset + 27;
+        offset = table + segments;
+        if (offset > bytes.length) return false;
+        for (let i = 0; i < segments; i++) {
+          const size = bytes[table + i];
+          if (!length) start = offset;
+          length += size;
+          offset += size;
+          if (offset > bytes.length || (length > 1024 && !(packet === 1 && largeTags))) return false;
+          if (size === 255) continue;
+          if (packet === 0) {
+            if (length < 19 || !signature(start, "OpusHead") || bytes[start + 8] !== 1 ||
+                ![1, 2].includes(bytes[start + 9]) || bytes[start + 18] !== 0) return false;
+          } else if (packet === 1) {
+            if (length < 16 || !signature(start, "OpusTags")) return false;
+          } else {
+            if (!length) return false;
+            // RFC 6716 §3.1: TOC configuration and frame count determine duration.
+            const toc = bytes[start], config = toc >> 3, code = toc & 3;
+            const frameMs = config < 12 ? [10, 20, 40, 60][config & 3]
+              : config < 16 ? [10, 20][config & 1] : [2.5, 5, 10, 20][config & 3];
+            if (code === 3 && length < 2) return false;
+            const count = code === 0 ? 1 : code === 3 ? bytes[start + 1] & 63 : 2;
+            if (!count || frameMs * count > (longPackets ? 120 : 40)) return false;
+          }
+          packet++;
+          length = 0;
+        }
+      }
+      return length === 0 && packet >= 3;
+    }
+
     async function convertAudioToOpus(file, outputName, settings, retriedWorkerError) {
       const ffmpeg = await loadFfmpeg();
       let inputStats;
       const encode = async function (targetLoudness, truePeak) {
         await runFfmpeg(ffmpeg, [
-          "-y", "-i", "input", "-map", "0:a:0", "-map_metadata", "0", "-vn",
+          "-y", "-i", "input", "-map", "0:a:0", "-map_metadata", "-1", "-map_metadata:s:a", "-1", "-vn",
           "-af", buildAudioFilter(settings, targetLoudness, truePeak, inputStats),
-          "-ar", String(settings.sampleRate), "-ac", String(settings.channels), "-c:a", "libopus", "-application", settings.application, "-b:a", settings.bitrate + "k", "-vbr", settings.vbr ? "on" : "off", "output.opus"
+          "-ar", String(settings.sampleRate), "-ac", String(settings.channels), "-c:a", "libopus", "-frame_duration", "20", "-application", settings.application, "-b:a", settings.bitrate + "k", "-vbr", settings.vbr ? "on" : "off", "output.opus"
         ]);
       };
 
@@ -656,9 +708,8 @@
           throw new Error("Das Profil „" + ENCODING_PRESETS[settings.preset].label + "“ würde diese Datei übersteuern. Sie wurde nicht übertragen. " + nextStep);
         }
         const bytes = new Uint8Array(await ffmpeg.readFile("output.opus"));
-        const header = new TextDecoder().decode(bytes.subarray(0, 128));
-        if (!bytes.length || !header.startsWith("OggS") || !header.includes("OpusHead")) {
-          throw new Error("Der Encoder hat keine gültige Ogg/Opus-Datei erzeugt.");
+        if (!compatibleOpus(bytes)) {
+          throw new Error("Der Encoder hat keinen kompatiblen Ogg/Opus-Clip erzeugt.");
         }
         return {
           file: new File([bytes], outputName, { type: "audio/ogg; codecs=opus" }),
@@ -843,6 +894,7 @@
     }
 
     async function checkFirmwareUpdate() {
+      opusSupport = {};
       latestFirmwareManifest = null;
       firmwareUpdateAvailable = false;
       firmwareRetryInBootloader = false;
@@ -862,6 +914,7 @@
           try {
             versionTools.parseFirmwareVersion(response.version);
             installedVersion = response.version;
+            opusSupport = opusSupportForVersion(installedVersion, versionTools.compareFirmwareVersions);
           } catch (_) {
             // Firmware without a usable version is treated like a pre-versioned release.
           }
@@ -1436,7 +1489,10 @@
       }
 
       let uploadFile = sourceFile;
-      if (!isOpus) {
+      if (!isOpus || !compatibleOpus(new Uint8Array(await sourceFile.arrayBuffer()), opusSupport)) {
+        if (!encodingSettingsLoaded) {
+          throw new Error("Dieser Clip muss neu kodiert werden. Bitte erneut verbinden, um das Lautstärkeprofil zu laden.");
+        }
         progress.removeAttribute("value");
         progressLabel.textContent = label + ": Lade FFmpeg und wandle lokal in Ogg/Opus um …";
         showNotice(sourceFile.name + " wird lokal normalisiert und kodiert …");
@@ -1614,7 +1670,8 @@
           decoder_start: "Decoder konnte nicht gestartet werden", output_start: "I2S konnte nicht gestartet werden",
           no_progress: "Zwei Sekunden ohne Audio-Ausgabe", drain_timeout: "Zeitlimit beim Leeren des Audiopuffers",
           watchdog_setup: "Watchdog konnte nicht aktiviert werden", watchdog_reset: "Watchdog hat den ESP32 neu gestartet",
-          unexpected_reset: "Unerwarteter Neustart während der Wiedergabe", invalid_packet: "Opus-Paket ist größer als 1024 Bytes"
+          unexpected_reset: "Unerwarteter Neustart während der Wiedergabe", invalid_packet: "Opus-Paket ist größer als 1024 Bytes",
+          decode_failed: "Opus-Clip konnte nicht dekodiert werden oder enthält keine abspielbaren Audiodaten"
         };
         const phases = { mount: "Dateisystem", select: "Clip-Auswahl", open: "Clip öffnen", start: "Decoderstart",
           play: "Wiedergabe", drain: "Puffer leeren", stop: "I2S abschalten", close: "Dateien schließen" };
