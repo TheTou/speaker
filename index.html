@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="page-version" content="7eedac839b43ef357fd0e404fb9bac3545b4a7d7eff74f6ced7b246a62f3d257">
+  <meta name="page-version" content="d0babfb44efe7965f65d71530c84ff02670de6ca1686f38c540d769902eb4f31">
   <title>Soundclips verwalten</title>
   <style>
     :root {
@@ -797,24 +797,58 @@
       });
     }
 
-    async function readResponses(currentReader, currentPort, currentWriter) {
+    // JSON lines and exact-length binary payloads can share a USB read.
+    // Never pass file bytes through TextDecoder, even across split reads.
+    function responseParser(onMessage) {
       const decoder = new TextDecoder();
-      let buffer = "";
+      const line = new Uint8Array(4096);
+      let used = 0, pending = null;
+      return function (bytes) {
+        let pos = 0;
+        while (pos < bytes.length) {
+          if (pending) {
+            const count = Math.min(bytes.length - pos, pending.length - used);
+            pending.data.set(bytes.subarray(pos, pos + count), used);
+            used += count;
+            pos += count;
+            if (used === pending.length) {
+              onMessage(pending);
+              pending = null;
+              used = 0;
+            }
+            continue;
+          }
+          const byte = bytes[pos++];
+          if (byte !== 10) {
+            if (used < line.length) line[used] = byte;
+            used++;
+            continue;
+          }
+          const length = used;
+          used = 0;
+          if (!length || length > line.length) continue;
+          let message;
+          try { message = JSON.parse(decoder.decode(line.subarray(0, length))); }
+          catch (_) { continue; } // Ignore boot messages.
+          if (!message || typeof message !== "object") continue;
+          if (message.type === "binary") {
+            if (!Number.isInteger(message.length) || message.length < 1 || message.length > 4096) {
+              throw new Error("Ungültige binäre Blockgröße.");
+            }
+            pending = { type: "binary", offset: message.offset, length: message.length,
+              data: new Uint8Array(message.length) };
+          } else onMessage(message);
+        }
+      };
+    }
+
+    async function readResponses(currentReader, currentPort, currentWriter) {
+      const parse = responseParser(deliver);
       try {
         while (true) {
           const result = await currentReader.read();
           if (result.done) break;
-          buffer += decoder.decode(result.value, { stream: true });
-          if (buffer.length > 4096 && buffer.indexOf("\n") < 0) buffer = "";
-          let newline = buffer.indexOf("\n");
-          while (newline >= 0) {
-            const line = buffer.slice(0, newline).trim();
-            buffer = buffer.slice(newline + 1);
-            if (line) {
-              try { deliver(JSON.parse(line)); } catch (_) { /* Ignore non-protocol boot text. */ }
-            }
-            newline = buffer.indexOf("\n");
-          }
+          parse(result.value);
         }
       } catch (_) {
         // A physical USB disconnect ends the readable stream.
@@ -1163,23 +1197,29 @@
       }
 
       const chunks = [];
+      let nextProgress = 0;
       let received = 0;
       try {
         while (received < size) {
-          await sendCommand({ cmd: "NEXT" });
+          await sendCommand({ cmd: "NEXT", binary: true });
           const message = await nextMessage(12000);
           if (message.type === "error") throw new Error(explainError(message.code));
-          if (message.type !== "data" || Number(message.offset) !== received || typeof message.data !== "string") {
+          const binary = message.type === "binary" && message.data instanceof Uint8Array;
+          if (Number(message.offset) !== received ||
+              (!binary && (message.type !== "data" || typeof message.data !== "string"))) {
             throw new Error("Ungültiger Datenblock beim Download.");
           }
-          const chunk = decodeBase64(message.data);
+          const chunk = binary ? message.data : decodeBase64(message.data);
           if (!chunk.length || chunk.length > chunkSize || chunk.length > size - received) {
             throw new Error("Ungültige Datenlänge beim Download.");
           }
           chunks.push(chunk);
           received += chunk.length;
-          progress.value = Math.round((received / size) * 100);
-          progressLabel.textContent = (label || "Vorschau") + ": " + formatSize(received) + " von " + formatSize(size);
+          if (received === size || performance.now() >= nextProgress) {
+            nextProgress = performance.now() + 100;
+            progress.value = Math.round((received / size) * 100);
+            progressLabel.textContent = (label || "Vorschau") + ": " + formatSize(received) + " von " + formatSize(size);
+          }
         }
 
         const finished = await nextMessage();
@@ -1488,8 +1528,9 @@
         return { skipped: true };
       }
 
-      let uploadFile = sourceFile;
-      if (!isOpus || !compatibleOpus(new Uint8Array(await sourceFile.arrayBuffer()), opusSupport)) {
+      let uploadBytes = isOpus ? new Uint8Array(await sourceFile.arrayBuffer()) : null;
+      if (!isOpus || !compatibleOpus(uploadBytes, opusSupport)) {
+        uploadBytes = null;
         if (!encodingSettingsLoaded) {
           throw new Error("Dieser Clip muss neu kodiert werden. Bitte erneut verbinden, um das Lautstärkeprofil zu laden.");
         }
@@ -1505,12 +1546,12 @@
         } finally {
           clearInterval(keepalive);
         }
-        uploadFile = converted.file;
+        uploadBytes = new Uint8Array(await converted.file.arrayBuffer());
         progress.value = 0;
         progressLabel.textContent = label + ": Lautstärke geprüft. Upload startet …";
       }
 
-      await sendCommand({ cmd: "UPLOAD", name: uploadName, size: uploadFile.size, replace: replace });
+      await sendCommand({ cmd: "UPLOAD", name: uploadName, size: uploadBytes.length, replace: replace });
       const ready = await nextMessage();
       if (ready.type === "error") throw new Error(explainError(ready.code));
       if (ready.type !== "ready") throw new Error("Der ESP32 ist nicht für den Upload bereit.");
@@ -1519,24 +1560,27 @@
         throw new Error("Ungültige Blockgröße vom ESP32.");
       }
 
-      for (let offset = 0; offset < uploadFile.size; offset += chunkSize) {
-        const end = Math.min(offset + chunkSize, uploadFile.size);
-        const chunk = new Uint8Array(await uploadFile.slice(offset, end).arrayBuffer());
-        await writer.write(chunk);
+      let nextProgress = 0;
+      for (let offset = 0; offset < uploadBytes.length; offset += chunkSize) {
+        const end = Math.min(offset + chunkSize, uploadBytes.length);
+        await writer.write(uploadBytes.subarray(offset, end));
         const ack = await nextMessage(20000);
         if (ack.type === "error") throw new Error(explainError(ack.code));
         if (ack.type !== "ack" || Number(ack.received) !== end) {
           throw new Error("Ungültige Bestätigung beim Upload.");
         }
-        progress.value = Math.round((end / uploadFile.size) * 100);
-        progressLabel.textContent = label + ": Hochgeladen " + formatSize(end) + " von " + formatSize(uploadFile.size);
+        if (end === uploadBytes.length || performance.now() >= nextProgress) {
+          nextProgress = performance.now() + 100;
+          progress.value = Math.round((end / uploadBytes.length) * 100);
+          progressLabel.textContent = label + ": Hochgeladen " + formatSize(end) + " von " + formatSize(uploadBytes.length);
+        }
       }
 
       const finished = await nextMessage();
       if (finished.type === "error") throw new Error(explainError(finished.code));
       if (finished.type !== "done") throw new Error("Der ESP32 hat den Upload nicht bestätigt.");
-      if (existing) existing.size = uploadFile.size;
-      else files.push({ name: uploadName, size: uploadFile.size });
+      if (existing) existing.size = uploadBytes.length;
+      else files.push({ name: uploadName, size: uploadBytes.length });
       return { skipped: false };
     }
 
